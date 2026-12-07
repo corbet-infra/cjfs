@@ -1,0 +1,9 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: jfs-gateway}
+spec:
+  template:
+    spec:
+      containers:
+        - name: gateway
+          command: [sh, -c, "exec juicefs gateway --writeback --cache-large-write --no-usage-report --metrics 0.0.0.0:9567 $META_URL :9000"]

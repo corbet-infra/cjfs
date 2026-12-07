@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# cjfs-check-options: one set of JuiceFS client settings for every volume, so a volume cannot drift.
+#   gateway      the shared `juicefs gateway` Deployment carries every required flag, has no resource limits
+#   mount pods   every pvcSelector entry of the JuiceFS CSI driver ConfigMap (mountPodPatch) has the same mount options,
+#                resources and probe as the others, apart from the StorageClass name and the cache directory; the required
+#                options are present; no entry has resource limits
+# Usage: cjfs-check-options GATEWAY_DEPLOYMENT.yaml CSI_CONFIGMAP.yaml     (needs jq and yq)
+# Environment (all optional):
+#   CJFS_GW_CONTAINER      container name in the gateway Deployment            (default: gateway)
+#   CJFS_GW_FLAGS          space-separated "--flag value" words, each is looked up as a substring of the command; entries are
+#                          separated by "|"   (default: "--writeback|--cache-large-write|--no-usage-report|--metrics")
+#   CJFS_MOUNT_OPTS        space-separated mount options that every entry must carry (default: "writeback no-usage-report")
+#   CJFS_CACHE_DIR_FMT     expected cache-dir of an entry, %s = StorageClass name   (default: unchecked)
+#   CJFS_EXCEPT_NO_BACKUP  space-separated StorageClass names allowed to differ in "backup-meta=0" (default: none)
+#   CJFS_EXCEPT_OPTS       option prefixes ignored when comparing entries (default: "backup-meta= atime-mode=")
+set -euo pipefail
+[ $# -eq 2 ] || { echo "usage: cjfs-check-options GATEWAY_DEPLOYMENT.yaml CSI_CONFIGMAP.yaml" >&2; exit 2; }
+gw=$1; cm=$2
+for tool in jq yq; do command -v "$tool" >/dev/null 2>&1 || { echo "cjfs-check-options: $tool is required" >&2; exit 2; }; done
+c=${CJFS_GW_CONTAINER:-gateway}
+bad=0
+fail() { echo "cjfs-check-options: $*" >&2; bad=1; }
+
+cmd=$(yq -r --arg c "$c" '.spec.template.spec.containers[] | select(.name == $c) | ((.command // []) + (.args // [])) | join(" ")' "$gw")
+[ -n "$cmd" ] || fail "$gw: no container '$c' with a command"
+IFS='|' read -ra want_flags <<<"${CJFS_GW_FLAGS:---writeback|--cache-large-write|--no-usage-report|--metrics}"
+for want in "${want_flags[@]}"; do
+  case "$cmd" in *"$want"*) ;; *) fail "$gw: the gateway lacks '$want'" ;; esac
+done
+[ "$(yq -r --arg c "$c" '.spec.template.spec.containers[] | select(.name == $c) | .resources.limits // "none"' "$gw")" = none ] \
+  || fail "$gw: the gateway has resource limits"
+
+ignore=${CJFS_EXCEPT_OPTS:-"backup-meta= atime-mode="}
+ign_json=$(printf '%s\n' $ignore | jq -R . | jq -sc .)
+norm=$(yq -r 'select(.kind == "ConfigMap") | .data["config.yaml"]' "$cm" | yq -c '.mountPodPatch[] | select(.pvcSelector != null)' | jq -c --argjson ign "$ign_json" '
+  {sc: .pvcSelector.matchStorageClassName,
+   opts: ((.mountOptions // []) | map(select(startswith("cache-dir=") | not))),
+   dir: ((.mountOptions // []) | map(select(startswith("cache-dir="))) | .[0] // ""),
+   rest: (del(.pvcSelector, .mountOptions)),
+   key: ({opts: ((.mountOptions // []) | map(select(. as $o | (startswith("cache-dir=") | not) and ($ign | map(. as $p | $o | startswith($p)) | any | not)))),
+          rest: (del(.pvcSelector, .mountOptions))})}')
+cnt=0; ref=""; refsc=""
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  cnt=$((cnt + 1))
+  sc=$(jq -r .sc <<<"$line")
+  if [ -n "${CJFS_CACHE_DIR_FMT:-}" ]; then
+    # shellcheck disable=SC2059
+    exp=$(printf "$CJFS_CACHE_DIR_FMT" "$sc"); dir=$(jq -r .dir <<<"$line")
+    [ "$dir" = "cache-dir=$exp" ] || fail "$cm: $sc: cache directory is '${dir#cache-dir=}', expected '$exp'"
+  fi
+  opts=$(jq -r '.opts | join(" ")' <<<"$line")
+  for want in ${CJFS_MOUNT_OPTS:-writeback no-usage-report}; do
+    case " $opts " in *" $want "*) ;; *) fail "$cm: $sc: the mount options lack '$want'" ;; esac
+  done
+  case " ${CJFS_EXCEPT_NO_BACKUP:-} " in *" $sc "*) ;; *) case " $opts " in *" backup-meta=0 "*) ;; *) fail "$cm: $sc: no 'backup-meta=0'" ;; esac ;; esac
+  [ "$(jq -c '.rest.resources.limits // "none"' <<<"$line")" = '"none"' ] || fail "$cm: $sc: the mount pod entry has resource limits"
+  key=$(jq -c .key <<<"$line")
+  if [ -z "$ref" ]; then ref=$key; refsc=$sc
+  elif [ "$key" != "$ref" ]; then fail "$cm: the entry of $sc differs from the entry of $refsc beyond the cache directory"; fi
+done <<<"$norm"
+[ "$cnt" -gt 0 ] || fail "$cm: no mountPodPatch entry with a pvcSelector found"
+[ "$bad" -eq 0 ] || exit 1
+echo "cjfs-check-options: ok ($cnt mount pod entr$([ "$cnt" = 1 ] && echo y || echo ies))"

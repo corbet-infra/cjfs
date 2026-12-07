@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: juicefs-csi-driver-config}
+data:
+  config.yaml: |
+    mountPodPatch:
+      - pvcSelector: {matchStorageClassName: jfs-a}
+        mountOptions: [writeback, no-usage-report, backup-meta=0, "cache-dir=/cache/jfs-a"]
+        resources: {requests: {cpu: 50m}}
+      - pvcSelector: {matchStorageClassName: jfs-b}
+        mountOptions: [writeback, no-usage-report, backup-meta=0, "cache-dir=/cache/jfs-b"]
+        resources: {requests: {cpu: 50m}}
