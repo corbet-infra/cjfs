@@ -16,6 +16,12 @@ CJFS_CACHE_DIR_FMT=/var/cache/juicefs/%s cjfs-check-options gateway-deployment.y
 
 The variables (`CJFS_GW_FLAGS`, `CJFS_MOUNT_OPTS`, `CJFS_EXCEPT_NO_BACKUP`, ...) are documented in the script header.
 
+## Design direction
+
+Design decisions for the system this repository is part of.
+
+- nixs3 deploys S3 gateways and mounts; cvgw, crfs, cswd and cjfs hold the code.
+
 ## License
 
 LGPL-3.0-or-later, see `LICENSE` and `COPYING`.
